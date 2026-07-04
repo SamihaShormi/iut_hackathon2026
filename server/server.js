@@ -21,7 +21,7 @@ async function bootstrap() {
 
   const port = Number(process.env.PORT || 4000);
 
-  await initializeDiscord();
+  await initializeDiscord(service);
 
   server.on('error', (error) => {
     if (error.code === 'EADDRINUSE') {

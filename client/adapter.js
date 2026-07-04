@@ -8,43 +8,78 @@ function getApiBaseUrl() {
 }
 
 function normalizeRoom(room) {
+  const normalizedRoom = String(room || '').trim().toLowerCase().replace(/\s+/g, '');
   const roomMap = {
     drawing: 'Drawing Room',
+    drawingroom: 'Drawing Room',
     work1: 'Work Room 1',
-    work2: 'Work Room 2'
+    workroom1: 'Work Room 1',
+    work2: 'Work Room 2',
+    workroom2: 'Work Room 2'
   };
 
-  return roomMap[room] || room;
+  return roomMap[normalizedRoom] || room || 'Unknown Room';
+}
+
+function normalizeTimestamp(value) {
+  if (!value) {
+    return new Date();
+  }
+
+  if (typeof value === 'number') {
+    return new Date(value > 9999999999 ? value : value * 1000);
+  }
+
+  const numericValue = Number(value);
+  if (Number.isFinite(numericValue)) {
+    return new Date(numericValue > 9999999999 ? numericValue : numericValue * 1000);
+  }
+
+  const parsedDate = new Date(value);
+  return Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+}
+
+function normalizeStatus(status) {
+  if (typeof status === 'string') {
+    return status.toLowerCase() === 'on' || status.toLowerCase() === 'true';
+  }
+
+  return Boolean(status);
 }
 
 function normalizeDevice(device) {
   const roomName = normalizeRoom(device.room);
   const isFan = String(device.type).toLowerCase() === 'fan';
-  const changedAt = device.changedAt || device.lastChanged
-    ? new Date((device.changedAt || device.lastChanged) * 1000)
-    : new Date();
+  const changedAt = normalizeTimestamp(device.changedAt || device.lastChanged || device.timestamp);
 
   return {
     id: device.id,
     name: `${roomName} - ${isFan ? 'Fan' : 'Light'} ${String(device.id).split('-').pop()}`,
     room: roomName,
     type: isFan ? 'Fan' : 'Light',
-    status: Boolean(device.status),
-    wattOn: device.powerRating || 0,
+    status: normalizeStatus(device.status),
+    wattOn: Number(device.powerRating || (isFan ? 60 : 15)),
     changedAt
   };
 }
 
 function normalizeAlerts(alerts = {}) {
-  return Object.values(alerts).map((alert) => ({
-    id: alert.id,
-    room: normalizeRoom(alert.room),
-    message: alert.message || 'Live alert reported by the monitoring service.',
-    condition: alert.type || 'ACTIVE',
-    severity: alert.type === 'AFTER_HOURS' ? 'MEDIUM' : 'HIGH',
-    since: new Date(alert.createdAt || alert.updatedAt || Date.now()),
-    durationMs: Date.now() - new Date(alert.createdAt || alert.updatedAt || Date.now()).getTime()
-  }));
+  const alertList = Array.isArray(alerts) ? alerts : Object.values(alerts);
+
+  return alertList.map((alert) => {
+    const since = normalizeTimestamp(alert.since || alert.createdAt || alert.updatedAt);
+    const severity = alert.severity || (alert.type === 'AFTER_HOURS' || alert.type === 'ROOM_POWER' ? 'MEDIUM' : 'HIGH');
+
+    return {
+      id: alert.id,
+      room: alert.room === 'All Rooms' ? alert.room : normalizeRoom(alert.room),
+      message: alert.message || (severity === 'HIGH' ? 'High power usage has been detected.' : 'Medium power usage has been detected.'),
+      condition: alert.condition || alert.type || 'ACTIVE',
+      severity,
+      since,
+      durationMs: alert.durationMs || Date.now() - since.getTime()
+    };
+  });
 }
 
 export function createDashboardAdapter({ onStateChange, onAlertsChange }) {
@@ -91,7 +126,7 @@ export function createDashboardAdapter({ onStateChange, onAlertsChange }) {
     });
 
     socket.on('power:update', (power) => {
-      onStateChange({ devices: [], power });
+      onStateChange({ power });
     });
 
     socket.on('alert:new', (alerts) => {

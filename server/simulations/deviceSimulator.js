@@ -1,4 +1,5 @@
 import process from 'node:process';
+import { pathToFileURL } from 'node:url';
 
 const SERVER_URL = process.env.SERVER_URL || 'http://127.0.0.1:4000';
 const SYNC_INTERVAL_MS = Number(process.env.SYNC_INTERVAL_MS || 15000);
@@ -168,7 +169,9 @@ async function runInteractiveLoop() {
   console.log('Simulator stopped.');
 }
 
-runInteractiveLoop().catch((error) => {
-  console.error('Simulator crashed:', error);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runInteractiveLoop().catch((error) => {
+    console.error('Simulator crashed:', error);
+    process.exit(1);
+  });
+}

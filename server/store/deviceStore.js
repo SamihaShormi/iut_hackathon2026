@@ -84,6 +84,21 @@ export function createDeviceStore(initialDevices = {}) {
     return clone(removedAlert);
   }
 
+  function replaceAlerts(nextAlerts) {
+    state.activeAlerts = {};
+    Object.values(nextAlerts || {}).forEach((alert) => {
+      const nextAlert = {
+        id: alert.id || randomUUID(),
+        ...alert,
+        createdAt: alert.createdAt || new Date().toISOString(),
+        resolved: alert.resolved ?? false
+      };
+      state.activeAlerts[nextAlert.id] = nextAlert;
+    });
+    stamp();
+    return getSnapshot();
+  }
+
   function listActiveAlerts() {
     return Object.values(state.activeAlerts).map((alert) => clone(alert));
   }
@@ -97,12 +112,15 @@ export function createDeviceStore(initialDevices = {}) {
     return getSnapshot();
   }
 
+  reset(initialDevices);
+
   return {
     getDevice,
     getSnapshot,
     listActiveAlerts,
     listDevices,
     removeAlert,
+    replaceAlerts,
     replaceDevices,
     reset,
     upsertAlert,

@@ -7,6 +7,11 @@ const ROOMS = [
   { id: 'work2', name: 'Work Room 2' }
 ];
 
+const OFFICE_OPEN_HOUR = 9;
+const OFFICE_CLOSE_HOUR = 17;
+const LONG_RUNNING_SECONDS = 2 * 60 * 60;
+const MEDIUM_ROOM_POWER_THRESHOLD = 120;
+
 const DEVICE_TEMPLATES = [
   { room: 'drawing', type: 'fan', powerRating: 60, suffix: 'fan-1' },
   { room: 'drawing', type: 'fan', powerRating: 60, suffix: 'fan-2' },
@@ -44,7 +49,61 @@ function buildInitialState() {
 }
 
 function getRoomName(roomId) {
-  return ROOMS.find((room) => room.id === roomId)?.name || roomId;
+  const normalizedRoom = String(roomId || '').trim().toLowerCase().replace(/\s+/g, '');
+  const aliases = {
+    drawing: 'drawing',
+    drawingroom: 'drawing',
+    work1: 'work1',
+    workroom1: 'work1',
+    work2: 'work2',
+    workroom2: 'work2'
+  };
+  const canonicalRoomId = aliases[normalizedRoom] || roomId;
+  return ROOMS.find((room) => room.id === canonicalRoomId)?.name || roomId;
+}
+
+function normalizeDeviceType(type) {
+  return String(type || '').toLowerCase() === 'fan' ? 'Fan' : 'Light';
+}
+
+function normalizeStatus(status) {
+  if (typeof status === 'string') {
+    return status.toLowerCase() === 'on' || status.toLowerCase() === 'true';
+  }
+
+  return Boolean(status);
+}
+
+function normalizeTimestamp(timestamp) {
+  if (!timestamp) {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  if (timestamp instanceof Date) {
+    return Math.floor(timestamp.getTime() / 1000);
+  }
+
+  if (typeof timestamp === 'number') {
+    return timestamp > 9999999999 ? Math.floor(timestamp / 1000) : timestamp;
+  }
+
+  const numericTimestamp = Number(timestamp);
+  if (Number.isFinite(numericTimestamp)) {
+    return numericTimestamp > 9999999999 ? Math.floor(numericTimestamp / 1000) : numericTimestamp;
+  }
+
+  const parsedDate = Date.parse(timestamp);
+  return Number.isNaN(parsedDate) ? Math.floor(Date.now() / 1000) : Math.floor(parsedDate / 1000);
+}
+
+function timestampToIso(timestamp) {
+  return new Date(normalizeTimestamp(timestamp) * 1000).toISOString();
+}
+
+function getDeviceLabel(device) {
+  const type = normalizeDeviceType(device.type);
+  const index = String(device.id || '').split('-').pop();
+  return `${type} ${index}`;
 }
 
 function getPowerForDevice(device) {
@@ -54,6 +113,7 @@ function getPowerForDevice(device) {
 export function createMonitoringService({ notifier } = {}) {
   const store = createDeviceStore(buildInitialState());
   const emitter = new EventEmitter();
+  const notifiedAlertIds = new Set();
 
   function emitChange() {
     emitter.emit('state:changed', store.getSnapshot());
@@ -81,13 +141,14 @@ export function createMonitoringService({ notifier } = {}) {
   }
 
   function upsertDevice(devicePayload) {
+    const deviceType = normalizeDeviceType(devicePayload.type);
     const updatedDevice = store.upsertDevice({
       id: devicePayload.deviceId || devicePayload.id,
-      room: devicePayload.room,
-      type: devicePayload.type,
-      status: devicePayload.status,
-      powerRating: devicePayload.powerRating,
-      lastChanged: devicePayload.timestamp || devicePayload.lastChanged || Math.floor(Date.now() / 1000)
+      room: getRoomName(devicePayload.room),
+      type: deviceType,
+      status: normalizeStatus(devicePayload.status),
+      powerRating: Number(devicePayload.powerRating || (deviceType === 'Fan' ? 60 : 15)),
+      lastChanged: normalizeTimestamp(devicePayload.timestamp || devicePayload.lastChanged)
     });
 
     emitChange();
@@ -96,13 +157,14 @@ export function createMonitoringService({ notifier } = {}) {
 
   function syncDevices(devices) {
     const entries = Object.entries(devices || {}).reduce((acc, [deviceId, payload]) => {
+      const deviceType = normalizeDeviceType(payload.type);
       acc[deviceId] = {
         id: deviceId,
-        room: payload.room,
-        type: payload.type,
-        status: payload.status,
-        powerRating: payload.powerRating,
-        lastChanged: payload.lastChanged || Math.floor(Date.now() / 1000)
+        room: getRoomName(payload.room),
+        type: deviceType,
+        status: normalizeStatus(payload.status),
+        powerRating: Number(payload.powerRating || (deviceType === 'Fan' ? 60 : 15)),
+        lastChanged: normalizeTimestamp(payload.lastChanged || payload.timestamp)
       };
       return acc;
     }, {});
@@ -115,6 +177,7 @@ export function createMonitoringService({ notifier } = {}) {
   function resolveAlert(alertId) {
     const alert = store.removeAlert(alertId);
     if (alert) {
+      notifiedAlertIds.delete(alertId);
       emitChange();
     }
     return alert;
@@ -124,68 +187,98 @@ export function createMonitoringService({ notifier } = {}) {
     const snapshot = store.getSnapshot();
     const now = new Date();
     const hour = now.getHours();
-    const isAfterHours = hour >= 17;
-
+    const isAfterHours = hour < OFFICE_OPEN_HOUR || hour >= OFFICE_CLOSE_HOUR;
     const activeDevices = Object.values(snapshot.devices).filter((device) => device.status);
+    const currentAlerts = snapshot.activeAlerts || {};
+    const nextAlerts = {};
 
-    const currentAlerts = snapshot.activeAlerts;
-
-    if (isAfterHours && activeDevices.length > 0) {
-      const existing = Object.values(currentAlerts).find((alert) => alert.type === 'AFTER_HOURS');
-      if (!existing) {
-        store.upsertAlert({
-          type: 'AFTER_HOURS',
-          room: activeDevices[0].room,
-          message: 'Devices remain active after office hours.',
-          resolved: false
-        });
-      }
+    function addAlert(alert) {
+      const existingAlert = currentAlerts[alert.id] || {};
+      nextAlerts[alert.id] = {
+        ...existingAlert,
+        ...alert,
+        createdAt: existingAlert.createdAt || alert.createdAt || new Date().toISOString(),
+        resolved: false
+      };
     }
 
-    const longRunning = activeDevices.filter((device) => {
-      const durationSeconds = Math.floor((Date.now() / 1000) - (device.lastChanged || 0));
-      return durationSeconds > 7200;
-    });
-
-    if (longRunning.length > 0) {
-      longRunning.forEach((device) => {
-        const existing = Object.values(currentAlerts).find((alert) => alert.type === 'LONG_RUNNING' && alert.room === device.room);
-        if (!existing) {
-          store.upsertAlert({
-            type: 'LONG_RUNNING',
-            room: device.room,
-            message: `${getRoomName(device.room)} has a device running for over 2 hours.`,
-            resolved: false
-          });
-        }
+    if (isAfterHours && activeDevices.length > 0) {
+      const earliestActiveTime = Math.min(...activeDevices.map((device) => normalizeTimestamp(device.lastChanged)));
+      addAlert({
+        id: 'after-hours',
+        type: 'AFTER_HOURS',
+        severity: 'MEDIUM',
+        room: 'All Rooms',
+        message: 'Medium power usage has been detected.',
+        condition: 'Devices active outside office hours',
+        createdAt: timestampToIso(earliestActiveTime)
       });
     }
 
-    const roomMap = Object.values(snapshot.devices).reduce((acc, device) => {
-      if (!acc[device.room]) {
-        acc[device.room] = [];
+    activeDevices.forEach((device) => {
+      const durationSeconds = Math.floor((Date.now() / 1000) - normalizeTimestamp(device.lastChanged));
+      if (durationSeconds >= LONG_RUNNING_SECONDS) {
+        addAlert({
+          id: `long-running-${device.id}`,
+          type: 'LONG_RUNNING',
+          severity: 'HIGH',
+          room: getRoomName(device.room),
+          message: 'High power usage has been detected.',
+          condition: `${getDeviceLabel(device)} active over 2 hours`,
+          createdAt: timestampToIso(device.lastChanged)
+        });
       }
-      acc[device.room].push(device);
+    });
+
+    const roomMap = Object.values(snapshot.devices).reduce((acc, device) => {
+      const roomName = getRoomName(device.room);
+      if (!acc[roomName]) {
+        acc[roomName] = [];
+      }
+      acc[roomName].push({ ...device, room: roomName });
       return acc;
     }, {});
 
-    Object.entries(roomMap).forEach(([roomId, devices]) => {
+    Object.entries(roomMap).forEach(([roomName, devices]) => {
       const activeInRoom = devices.filter((device) => device.status);
+      const roomPower = activeInRoom.reduce((sum, device) => sum + getPowerForDevice(device), 0);
+
+      if (activeInRoom.length > 0 && roomPower >= MEDIUM_ROOM_POWER_THRESHOLD) {
+        const earliestActiveTime = Math.min(...activeInRoom.map((device) => normalizeTimestamp(device.lastChanged)));
+        addAlert({
+          id: `room-power-${roomName.toLowerCase().replace(/\s+/g, '-')}`,
+          type: 'ROOM_POWER',
+          severity: 'MEDIUM',
+          room: roomName,
+          message: 'Medium power usage has been detected.',
+          condition: `${roomPower} W currently in use`,
+          createdAt: timestampToIso(earliestActiveTime)
+        });
+      }
+
       if (activeInRoom.length === devices.length && devices.length > 0) {
-        const existing = Object.values(currentAlerts).find((alert) => alert.type === 'ROOM_FULLY_ACTIVE' && alert.room === roomId);
-        if (!existing) {
-          const durationSeconds = Math.floor((Date.now() / 1000) - (Math.min(...activeInRoom.map((device) => device.lastChanged || 0))) );
-          if (durationSeconds > 7200) {
-            store.upsertAlert({
-              type: 'ROOM_FULLY_ACTIVE',
-              room: roomId,
-              message: `${getRoomName(roomId)} has all devices ON for more than 2 hours.`,
-              resolved: false
-            });
-          }
+        const earliestActiveTime = Math.min(...activeInRoom.map((device) => normalizeTimestamp(device.lastChanged)));
+        const durationSeconds = Math.floor((Date.now() / 1000) - earliestActiveTime);
+        if (durationSeconds >= LONG_RUNNING_SECONDS) {
+          addAlert({
+            id: `room-fully-active-${roomName.toLowerCase().replace(/\s+/g, '-')}`,
+            type: 'ROOM_FULLY_ACTIVE',
+            severity: 'HIGH',
+            room: roomName,
+            message: 'High power usage has been detected.',
+            condition: 'All devices active over 2 hours',
+            createdAt: timestampToIso(earliestActiveTime)
+          });
         }
       }
     });
+
+    store.replaceAlerts(nextAlerts);
+    for (const alertId of [...notifiedAlertIds]) {
+      if (!nextAlerts[alertId]) {
+        notifiedAlertIds.delete(alertId);
+      }
+    }
 
     emitChange();
     return store.getSnapshot();
@@ -207,9 +300,9 @@ export function createMonitoringService({ notifier } = {}) {
 
     const activeAlerts = Object.values(snapshot.activeAlerts);
     activeAlerts.forEach((alert) => {
-      if (!alert.notified) {
+      if (!notifiedAlertIds.has(alert.id)) {
         dispatchAlert(alert);
-        alert.notified = true;
+        notifiedAlertIds.add(alert.id);
       }
     });
 
